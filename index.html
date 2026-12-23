@@ -41,6 +41,154 @@
     For more details:
     * https://docs.flutter.dev/platform-integration/web/initialization
   -->
+  <script>
+  // 音声再生エンジン（iPad + Bluetoothスピーカー向け）
+  window.iclsAudio = (function () {
+    // 調整用の値
+    var KEEP_ALIVE_LEVEL = 0.0006; // 接続を保つ微小ノイズの大きさ（聞こえない程度）
+    var WARMUP_SEC = 0.8;          // 接続し直した直後だけ、再生をこの秒数待つ
+    var SILENCE_LEVEL = 0.006;     // これより小さい冒頭部分は無音とみなす
+    var LEAD_MARGIN_SEC = 0.03;    // 声の直前に残す余白
+
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    var ctx, keepAlive, warmSince = 0, current = null, requestId = 0;
+    var cache = {}; // url -> Promise<{buffer, offset}>
+
+    // iPadが消音モードでも鳴るようにする（対応OSのみ）
+    try { navigator.audioSession.type = 'playback'; } catch (e) {}
+
+    function createContext() {
+      ctx = new Ctx({ latencyHint: 'interactive' });
+      keepAlive = null;
+      ctx.onstatechange = function () {
+        // 画面ロックや着信で止まったら、次のタップで接続し直す
+        if (ctx.state !== 'running') stopKeepAlive();
+        else startKeepAlive();
+      };
+    }
+
+    function startKeepAlive() {
+      if (keepAlive || ctx.state !== 'running') return;
+      var buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+      var data = buf.getChannelData(0);
+      for (var i = 0; i < data.length; i++) {
+        data[i] = (Math.random() * 2 - 1) * KEEP_ALIVE_LEVEL;
+      }
+      keepAlive = ctx.createBufferSource();
+      keepAlive.buffer = buf;
+      keepAlive.loop = true;
+      keepAlive.connect(ctx.destination);
+      keepAlive.start();
+      warmSince = ctx.currentTime;
+    }
+
+    function stopKeepAlive() {
+      if (!keepAlive) return;
+      try { keepAlive.stop(); } catch (e) {}
+      keepAlive = null;
+    }
+
+    function unlock() {
+      if (ctx.state === 'closed') createContext();
+      if (ctx.state === 'running') startKeepAlive();
+      else ctx.resume().then(startKeepAlive, function () {});
+    }
+
+    function findStart(buffer) {
+      var first = buffer.length;
+      for (var c = 0; c < buffer.numberOfChannels; c++) {
+        var d = buffer.getChannelData(c);
+        for (var i = 0; i < first; i++) {
+          if (Math.abs(d[i]) > SILENCE_LEVEL) { first = i; break; }
+        }
+      }
+      if (first === buffer.length) return 0;
+      return Math.max(0, first / buffer.sampleRate - LEAD_MARGIN_SEC);
+    }
+
+    function load(url) {
+      if (!cache[url]) {
+        cache[url] = fetch(url)
+          .then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.arrayBuffer();
+          })
+          .then(function (bytes) {
+            return new Promise(function (ok, ng) {
+              ctx.decodeAudioData(bytes, ok, ng);
+            });
+          })
+          .then(function (buffer) {
+            return { buffer: buffer, offset: findStart(buffer) };
+          });
+        cache[url].catch(function () { delete cache[url]; });
+      }
+      return cache[url];
+    }
+
+    function stopCurrent() {
+      if (!current) return;
+      var c = current;
+      current = null;
+      c.source.onended = null;
+      try {
+        // プツッという音を防ぐため、ごく短くフェードアウトして止める
+        c.gain.gain.setValueAtTime(1, ctx.currentTime);
+        c.gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.02);
+        c.source.stop(ctx.currentTime + 0.02);
+      } catch (e) {}
+    }
+
+    function waitRunning() {
+      return new Promise(function (ok, ng) {
+        var tries = 0;
+        (function check() {
+          if (ctx.state === 'running') return ok();
+          if (++tries > 40) return ng(new Error('audio not running'));
+          setTimeout(check, 50);
+        })();
+      });
+    }
+
+    function play(url, onEnded) {
+      var id = ++requestId;
+      stopCurrent();
+      unlock();
+      return Promise.all([load(url), waitRunning()]).then(function (r) {
+        if (id !== requestId) return false; // 後から別のボタンが押された
+        startKeepAlive();
+        var sound = r[0];
+        var source = ctx.createBufferSource();
+        var gain = ctx.createGain();
+        source.buffer = sound.buffer;
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        source.onended = function () {
+          current = null;
+          onEnded();
+        };
+        current = { source: source, gain: gain };
+        source.start(Math.max(ctx.currentTime, warmSince + WARMUP_SEC), sound.offset);
+        return true;
+      }).catch(function (e) {
+        // 音声出力が固まった場合は、次のタップで作り直す
+        if (ctx.state !== 'running') {
+          try { ctx.close(); } catch (x) {}
+          createContext();
+        }
+        throw e;
+      });
+    }
+
+    createContext();
+    // 画面のどこかを最初に触った時点でスピーカーを起こしておく
+    ['touchend', 'mousedown', 'keydown'].forEach(function (type) {
+      document.addEventListener(type, unlock, true);
+    });
+
+    return { load: load, play: play };
+  })();
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>
