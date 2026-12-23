@@ -1,9 +1,18 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:js_interop';
+import 'dart:ui_web' as ui_web;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:audioplayers/audioplayers.dart';
+
+// 音声の再生は web/index.html 内の iclsAudio（Web Audio）が担当する。
+@JS('iclsAudio.load')
+external JSPromise<JSAny?> _jsLoad(JSString url);
+
+@JS('iclsAudio.play')
+external JSPromise<JSBoolean> _jsPlay(JSString url, JSFunction onEnded);
+
+String _audioUrl(String fileName) =>
+    ui_web.assetManager.getAssetUrl('assets/audio/$fileName');
 
 void main() {
   runApp(const IclsVoiceApp());
@@ -36,10 +45,6 @@ class ScenarioVoicePage extends StatefulWidget {
 class _ScenarioVoicePageState extends State<ScenarioVoicePage>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
-  late AudioPlayer _audioPlayer;
-  late Uint8List _silentWavBytes;
-
-  StreamSubscription<void>? _completeSub;
   String _statusMessage = '設定ファイルを読み込み中...';
   bool _isLoading = true;
   int _playRequestId = 0;
@@ -56,63 +61,13 @@ class _ScenarioVoicePageState extends State<ScenarioVoicePage>
   void initState() {
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
-    _audioPlayer = AudioPlayer();
-    _silentWavBytes = _createSilentWav(durationMs: 250, sampleRate: 16000);
-
-    _completeSub = _audioPlayer.onPlayerComplete.listen((_) {
-      if (!mounted) return;
-      setState(() {
-        if (_statusMessage.startsWith('再生中:')) {
-          _statusMessage = '再生完了（タップして再生）';
-        }
-      });
-    });
-
     _loadConfigJson();
   }
 
   @override
   void dispose() {
-    _completeSub?.cancel();
     _tabController.dispose();
-    _audioPlayer.dispose();
     super.dispose();
-  }
-
-  Uint8List _createSilentWav({int durationMs = 250, int sampleRate = 16000}) {
-    const numChannels = 1;
-    const bitsPerSample = 16;
-    final numSamples = (sampleRate * durationMs) ~/ 1000;
-    final byteRate = sampleRate * numChannels * (bitsPerSample ~/ 8);
-    final blockAlign = numChannels * (bitsPerSample ~/ 8);
-    final dataSize = numSamples * blockAlign;
-    final totalSize = 44 + dataSize;
-
-    final buffer = ByteData(totalSize);
-
-    void writeAscii(int offset, String s) {
-      for (int i = 0; i < s.length; i++) {
-        buffer.setUint8(offset + i, s.codeUnitAt(i));
-      }
-    }
-
-    writeAscii(0, 'RIFF');
-    buffer.setUint32(4, 36 + dataSize, Endian.little);
-    writeAscii(8, 'WAVE');
-
-    writeAscii(12, 'fmt ');
-    buffer.setUint32(16, 16, Endian.little);
-    buffer.setUint16(20, 1, Endian.little);
-    buffer.setUint16(22, numChannels, Endian.little);
-    buffer.setUint32(24, sampleRate, Endian.little);
-    buffer.setUint32(28, byteRate, Endian.little);
-    buffer.setUint16(32, blockAlign, Endian.little);
-    buffer.setUint16(34, bitsPerSample, Endian.little);
-
-    writeAscii(36, 'data');
-    buffer.setUint32(40, dataSize, Endian.little);
-
-    return buffer.buffer.asUint8List();
   }
 
   Future<void> _loadConfigJson() async {
@@ -131,8 +86,8 @@ class _ScenarioVoicePageState extends State<ScenarioVoicePage>
         _scenario3Adlibs = List<dynamic>.from(data['scenario3_adlib'] ?? []);
 
         _isLoading = false;
-        _statusMessage = '準備完了（タップして再生）';
       });
+      await _preloadAll();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -142,38 +97,67 @@ class _ScenarioVoicePageState extends State<ScenarioVoicePage>
     }
   }
 
+  // 全音声を先に読み込み、ボタンを押してからの読み込み待ちをなくす
+  Future<void> _preloadAll() async {
+    final files = [
+      ..._scenario1Files,
+      ..._scenario1Adlibs,
+      ..._scenario2Files,
+      ..._scenario2Adlibs,
+      ..._scenario3Files,
+      ..._scenario3Adlibs,
+    ].map((item) => (item as Map)['file'].toString()).toList();
+
+    var done = 0;
+    var failed = 0;
+    const batchSize = 4;
+    for (var i = 0; i < files.length; i += batchSize) {
+      await Future.wait(files.skip(i).take(batchSize).map((file) async {
+        try {
+          await _jsLoad(_audioUrl(file).toJS).toDart;
+        } catch (_) {
+          failed++;
+        }
+        done++;
+      }));
+      if (!mounted) return;
+      // 読み込み中にボタンが押された場合は、再生の表示を上書きしない
+      if (_playRequestId == 0) {
+        setState(() {
+          _statusMessage = '音声を読み込み中... $done / ${files.length}';
+        });
+      }
+    }
+
+    if (!mounted || _playRequestId != 0) return;
+    setState(() {
+      _statusMessage = failed == 0
+          ? '準備完了（タップして再生）'
+          : '読み込めない音声が$failed件あります（通信を確認して再読み込み）';
+    });
+  }
+
   Future<void> _playSound(String fileName, String label) async {
     final int currentRequestId = ++_playRequestId;
 
-    try {
-      if (!mounted) return;
+    void onEnded() {
+      if (currentRequestId != _playRequestId || !mounted) return;
       setState(() {
-        _statusMessage = '接続待機中: $label';
+        _statusMessage = '再生完了（タップして再生）';
       });
+    }
 
-      await _audioPlayer.stop();
-      if (currentRequestId != _playRequestId) return;
-
-      await _audioPlayer.setVolume(0.0);
-      await _audioPlayer.play(BytesSource(_silentWavBytes));
-      await Future.delayed(const Duration(milliseconds: 220));
-      if (currentRequestId != _playRequestId) return;
-
-      await _audioPlayer.stop();
-      await _audioPlayer.setVolume(1.0);
-      if (currentRequestId != _playRequestId) return;
-
-      if (!mounted) return;
+    try {
       setState(() {
         _statusMessage = '再生中: $label';
       });
-
-      await _audioPlayer.play(AssetSource('audio/$fileName'));
+      await _jsPlay(_audioUrl(fileName).toJS, onEnded.toJS).toDart;
     } catch (e) {
       if (currentRequestId != _playRequestId || !mounted) return;
       setState(() {
-        _statusMessage = '再生エラー: $e';
+        _statusMessage = '再生できませんでした。もう一度タップしてください';
       });
+      debugPrint('play error: $e');
     }
   }
 
